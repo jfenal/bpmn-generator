@@ -857,15 +857,120 @@ export function splitMixedGateways(container, usedIds) {
   return split;
 }
 
+function edgesByEndpoint(edges, endpoint) {
+  const groups = new Map();
+  for (const edge of edges) {
+    const id = edge[endpoint];
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(edge);
+  }
+  return groups;
+}
+
+function* flowContainers(model) {
+  const pending = [...(model.pools ?? [model])].reverse();
+  while (pending.length) {
+    const container = pending.pop();
+    yield container;
+    for (let i = (container.nodes?.length ?? 0) - 1; i >= 0; i--) {
+      const node = container.nodes[i];
+      if (node.nodes || node.edges) pending.push(node);
+    }
+  }
+}
+
+/** Strict-mode witnesses matching bpmnlint's unconditional outgoing-flow check. */
+export function implicitSplits(model) {
+  const ids = [];
+  for (const { nodes = [], edges = [] } of flowContainers(normalizeEdgeIds(model))) {
+    const { defaultBySource, conditionById } = resolveFlowSemantics(nodes, edges);
+    const outgoing = edgesByEndpoint(edges, 'source');
+    for (const node of nodes) {
+      if (!isActivity(node.type) && !isEvent(node.type)) continue;
+      const unconditional = (outgoing.get(node.id) ?? []).filter((edge) =>
+        defaultBySource.get(node.id) !== edge.id && !conditionById.has(edge.id));
+      if (unconditional.length > 1) ids.push(node.id);
+    }
+  }
+  return ids;
+}
+
+/** Find a fork branch through a straight chain where a token cannot take another route. */
+function linearBranch(edge, target, graph) {
+  const { incoming, outgoing, forks, attached, types } = graph;
+  const seen = new Set([target]);
+  while (!seen.has(edge.source)) {
+    const id = edge.source;
+    if (forks.has(id)) return edge;
+    const conditional = edge.condition || (edge.isConditional && edge.label);
+    if (!isActivity(types.get(id)) || attached.has(id) || conditional || outgoing.get(id)?.length !== 1) return null;
+    const before = incoming.get(id);
+    if (before?.length !== 1) return null;
+    seen.add(id);
+    edge = before[0];
+  }
+  return null;
+}
+
+/** Detect possible parallel provenance when a join cannot be proved from linear branches. */
+function sharesParallelFork(ins, target, { incoming, forks, types }) {
+  const firstBranch = new Map();
+  const pending = [...ins];
+  const seen = new Set();
+  while (pending.length) {
+    const edge = pending.pop();
+    const id = edge.source;
+    if (id === target || seen.has(edge)) continue;
+    seen.add(edge);
+    if (forks.has(id)) {
+      if (firstBranch.has(id) && firstBranch.get(id) !== edge) return true;
+      firstBranch.set(id, edge);
+    }
+    const before = incoming.get(id) ?? [];
+    if (types.get(id) !== 'parallelGateway' || before.length < 2) {
+      for (const previous of before) pending.push(previous);
+    }
+  }
+  return false;
+}
+
+function autoJoinPlans({ nodes = [], edges = [] }) {
+  const incoming = edgesByEndpoint(edges, 'target');
+  const outgoing = edgesByEndpoint(edges, 'source');
+  const types = new Map(nodes.map((node) => [node.id, node.type]));
+  const forks = new Set(nodes.filter((node) =>
+    node.type === 'parallelGateway' && (outgoing.get(node.id)?.length ?? 0) > 1).map((node) => node.id));
+  const attached = new Set(nodes.map((node) => node.attachedTo).filter(Boolean));
+  const graph = { incoming, outgoing, types, forks, attached };
+
+  const plans = [];
+  for (const node of nodes) {
+    const ins = incoming.get(node.id) ?? [];
+    if ((!isActivity(node.type) && !isEvent(node.type)) || ins.length < 2) continue;
+    let type = 'exclusiveGateway';
+    if (forks.size) {
+      const branches = ins.map((edge) => linearBranch(edge, node.id, graph));
+      const fork = branches[0]?.source;
+      const complete = fork !== undefined && outgoing.get(fork).length === ins.length
+        && branches.every((edge) => edge?.source === fork) && new Set(branches).size === ins.length;
+      if (complete) type = 'parallelGateway';
+      else if (sharesParallelFork(ins, node.id, graph)) type = null;
+    }
+    plans.push({ node, ins, type });
+  }
+  return plans;
+}
+
+/** Auto-join targets whose branch synchronization needs an authored gateway. */
+export function ambiguousAutoJoins(model) {
+  return [...flowContainers(model)].flatMap((container) => autoJoinPlans(container)
+    .filter(({ type }) => type === null).map(({ node }) => node.id));
+}
+
 /**
- * bpmnlint `fake-join`: an Activity or Event with more than one incoming sequence
- * flow. Insert an exclusive converging gateway in front of each such node and
- * rewire the incoming edges through it. Exclusive (not parallel) — multi-in
- * nodes in this convention are XOR rework/merge joins; AND joins stay authored.
- *
- * Mutates `container` in place. Recurses into expanded subprocess children.
- *
- * @returns {number} how many join gateways were inserted
+ * Insert a gateway for a multi-in activity or event. A complete, independently traceable
+ * set of branches from one parallel fork gets a parallel join. Unclear parallel paths
+ * stay as authored, and other merges use the existing exclusive join.
  */
 export function insertAutoJoinGateways(container, usedIds) {
   let inserted = 0;
@@ -876,28 +981,14 @@ export function insertAutoJoinGateways(container, usedIds) {
     if (n.nodes || n.edges) inserted += insertAutoJoinGateways(n, usedIds);
   }
 
-  const incoming = new Map();
-  for (const e of edges) {
-    if (!incoming.has(e.target)) incoming.set(e.target, []);
-    incoming.get(e.target).push(e);
-  }
-
-  // Snapshot targets that need a join — rewiring mutates `edges`.
-  const victims = nodes.filter((n) => {
-    if (isGateway(n.type)) return false;
-    if (!isActivity(n.type) && !isEvent(n.type)) return false;
-    return (incoming.get(n.id) || []).length > 1;
-  });
-
-  for (const n of victims) {
-    const ins = incoming.get(n.id) || [];
-    if (ins.length <= 1) continue;
+  for (const { node: n, ins, type } of autoJoinPlans(container)) {
+    if (!type) continue;
     const joinId = allocateId(usedIds, `gw_join_${n.id}`);
     const flowId = allocateId(usedIds, `flow_${joinId}_${n.id}`);
     const lane = n.lane;
     nodes.push({
       id: joinId,
-      type: 'exclusiveGateway',
+      type,
       name: '',
       has_join: true,
       _autoJoin: true,

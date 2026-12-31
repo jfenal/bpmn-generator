@@ -2,7 +2,7 @@
  * Fence for insertAutoJoinGateways — bpmnlint fake-join remediation.
  */
 import { describe, test, expect } from '@jest/globals';
-import { insertAutoJoinGateways, preprocessLogicCore } from './topology.js';
+import { ambiguousAutoJoins, insertAutoJoinGateways, preprocessLogicCore } from './topology.js';
 
 describe('insertAutoJoinGateways', () => {
   test('rewires multi-in activity through an exclusive converging gateway', () => {
@@ -36,6 +36,39 @@ describe('insertAutoJoinGateways', () => {
     const intoA = proc.edges.filter((e) => e.target === 'A');
     expect(intoA).toHaveLength(1);
     expect(intoA[0].source).toBe(join.id);
+  });
+
+  const twoBranches = (forkType) => ({
+    nodes: [
+      { id: 'fork', type: forkType },
+      { id: 'a', type: 'task' },
+      { id: 'b', type: 'task' },
+      { id: 'target', type: 'task' },
+    ],
+    edges: [
+      { id: 'fa', source: 'fork', target: 'a' },
+      { id: 'fb', source: 'fork', target: 'b' },
+      { id: 'at', source: 'a', target: 'target' },
+      { id: 'bt', source: 'b', target: 'target' },
+    ],
+  });
+  const usedIds = (proc) => new Set([...proc.nodes, ...proc.edges].map(({ id }) => id));
+
+  test.each(['parallelGateway', 'exclusiveGateway'])('preserves %s branch semantics at the join', (type) => {
+    const proc = twoBranches(type);
+    expect(insertAutoJoinGateways(proc, usedIds(proc))).toBe(1);
+    expect(proc.nodes.find((node) => node.id === 'gw_join_target')?.type).toBe(type);
+    expect(proc.edges.filter((edge) => edge.target === 'gw_join_target').map(({ id }) => id)).toEqual(['at', 'bt']);
+    expect(proc.edges.filter((edge) => edge.target === 'target').map(({ source }) => source)).toEqual(['gw_join_target']);
+  });
+
+  test('reports a parallel fork with a branch that can bypass the proposed join', () => {
+    const proc = twoBranches('parallelGateway');
+    proc.nodes.push({ id: 'end', type: 'endEvent' });
+    proc.edges.push({ id: 'skip', source: 'b', target: 'end', condition: 'conditions allow bypass' });
+    expect(ambiguousAutoJoins(proc)).toEqual(['target']);
+    expect(insertAutoJoinGateways(proc, usedIds(proc))).toBe(0);
+    expect(proc.edges.filter((edge) => edge.target === 'target')).toHaveLength(2);
   });
 
   test('is idempotent — a second pass inserts nothing', () => {
