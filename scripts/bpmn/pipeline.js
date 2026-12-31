@@ -30,7 +30,7 @@ import { loadConfig, CFG } from '../shared/utils.js';
 import { validateLogicCore } from './validate.js';
 import { validateLogicCoreSchema, LAYOUT_SWITCHES } from './schema-gate.js';
 import { resolveRuleProfile } from './rules.js';
-import { inferGatewayDirections, sortNodesTopologically, orderLanesByFlow, orderGatewayExitsByTargetLane, preprocessLogicCore, identifyHappyPathNodes, identifyFeedbackEdges, normalizeEdgeIds } from './topology.js';
+import { inferGatewayDirections, sortNodesTopologically, orderLanesByFlow, orderGatewayExitsByTargetLane, preprocessLogicCore, identifyHappyPathNodes, identifyFeedbackEdges, normalizeEdgeIds, ambiguousAutoJoins, implicitSplits } from './topology.js';
 import { logicCoreToElk, runElkLayout } from './layout.js';
 import { buildCoordinateMap, alignSameLaneChains, alignMultiInJoins, placeNodeLabels, placeNodeLabelsAvoidingFlows, enforceOrthogonal, clipOrthogonal, routeMessageFlows, repairMessageFlowLabels, growParticipantGapsForLabels, computeSequenceFlowLabel, flattenProcessEdges, flattenProcessNodes } from './coordinates.js';
 import { checkDiagramIntegrity, formatDiWarnings } from './di-check.js';
@@ -201,6 +201,12 @@ async function runPipeline(logicCore, opts = {}) {
   for (const key of LAYOUT_SWITCHES) {
     if (opts[key] !== undefined && typeof opts[key] !== 'boolean') {
       throw new TypeError(`${key} must be a boolean (got ${JSON.stringify(opts[key])})`);
+    }
+  }
+
+  if ((opts.autoJoinGateways ?? (CFG.layout?.autoJoinGateways === true)) && !opts._subPlane) {
+    for (const id of ambiguousAutoJoins(lc)) {
+      warnings.push(`Node "${id}" may receive tokens from more than one branch of a parallel fork. Add an explicit join gateway that matches the branch semantics.`);
     }
   }
 
@@ -815,6 +821,17 @@ async function main() {
     console.error('\n✗ Schema-Gate: Logic-Core input violates references/input-schema.json:');
     schemaCheck.errors.forEach(e => console.error(`  · ${e.path} ${e.message}`));
     process.exit(1);
+  }
+
+  if (strict) {
+    const splits = implicitSplits(parsedInput);
+    if (splits.length) {
+      console.error('✗ --strict: implicit parallel split. No files written.');
+      for (const id of splits) {
+        console.error(`  · Node "${id}" has multiple unconditional outgoing flows. Use an explicit parallel gateway before those branches.`);
+      }
+      process.exit(1);
+    }
   }
 
   // --decisions: Decision-Core JSON or .dmn files (routed by content, dmn/load-decisions.js), whose

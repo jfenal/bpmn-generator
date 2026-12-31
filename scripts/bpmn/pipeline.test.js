@@ -4555,6 +4555,16 @@ describe('CLI enforcement (schema-gate + --strict)', () => {
     expect(r.bpmnExists).toBe(false);
   });
 
+  test('--strict rejects an implicit parallel split before writing BPMN', async () => {
+    const split = structuredClone(goodProcess);
+    split.nodes.push({ id: 't2', type: 'userTask', name: 'Unterlagen prüfen' });
+    split.edges.push({ id: 'f3', source: 't1', target: 't2' });
+    const result = await runCli(split, { strict: true });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/Node "t1".*explicit parallel gateway/);
+    expect(result.bpmnExists).toBe(false);
+  });
+
   test('clean input passes --strict with exit 0', async () => {
     const r = await runCli(goodProcess, { strict: true });
     expect(r.status).toBe(0);
